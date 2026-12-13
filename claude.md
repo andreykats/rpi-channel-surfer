@@ -145,6 +145,7 @@ input_driver = "udev"
 - Sends channel (0-13) over **I2C bus** at address `0x8`
 - Channel 0 = dead zone (ignored)
 - `ChannelSwitcher` polls via an `EncoderBackend` (I2C in production, FIFO-backed mock in tests). Backend selected by `[encoder] backend = i2c|mock`.
+- The modulator keeps its band and per-band frequency through power loss; `previous_values.pkl` is authoritative across restarts (no "first entry resets the band" assumption).
 - Startup default channel is **2** but `run()` reads the encoder synchronously before threads start, so the actual initial channel matches the dial position.
 
 ### GPIO Relays (RF Modulator Control)

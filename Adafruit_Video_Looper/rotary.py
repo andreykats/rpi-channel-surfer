@@ -71,12 +71,10 @@ class ChannelSwitcher:
         # Encoder backend (i2c by default; mock available via config).
         self._backend = create_backend(config) if config is not None else _build_default_backend()
 
-        # Load previously set frequencies and band from file
+        # Load previously set frequencies and band from file. The modulator
+        # keeps its band and each band's frequency through power loss, so the
+        # saved state stays authoritative across looper restarts and reboots.
         self.frequency_by_band, self.previous_band = self.load_previous_values()
-
-        # Track which bands we've visited this session (hardware remembers
-        # per-band frequency only after first entry).
-        self.visited_bands = {self.previous_band}
 
         elog.info('switcher init frequency_by_band=%s previous_band=%s',
                   self.frequency_by_band, self.previous_band)
@@ -193,16 +191,9 @@ class ChannelSwitcher:
             time.sleep(BAND_SETTLE_S)
             log.info('band settle done')
 
-            # Hardware resets per-band freq on first entry only.
-            if target_band not in self.visited_bands:
-                band_start_frequencies = {1: 2, 2: 16}
-                start = band_start_frequencies.get(target_band, target_freq)
-                self.frequency_by_band[target_band] = start
-                self.visited_bands.add(target_band)
-                log.info('band first-entry target=%d freq=%d', target_band, start)
-            else:
-                log.info('band returning target=%d freq=%d',
-                         target_band, self.frequency_by_band[target_band])
+            # The modulator returns to the frequency it last had on this band.
+            log.info('band returning target=%d freq=%d',
+                     target_band, self.frequency_by_band[target_band])
 
             self.previous_band = target_band
             self.save_previous_values()
@@ -263,7 +254,8 @@ class ChannelSwitcher:
             with open(self._state_file, 'rb') as f:
                 data = pickle.load(f)
                 if isinstance(data, tuple) and isinstance(data[0], dict):
-                    return (data[0], data[1])
+                    # Fill any band missing from an older file with its default.
+                    return ({**default_frequencies, **data[0]}, data[1])
                 elif isinstance(data, tuple):
                     old_freq, old_band = data
                     frequencies = default_frequencies.copy()
