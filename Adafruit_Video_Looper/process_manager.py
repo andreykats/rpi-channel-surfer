@@ -1,5 +1,6 @@
 import configparser
 import importlib
+import json
 import logging
 import os
 import re
@@ -56,6 +57,49 @@ class PlaylistIntent:
     successful playlist.json write; consumed by the channel worker."""
     channel: int
     playlist: Playlist
+
+
+def _probe_seconds(value) -> Optional[float]:
+    """Parse an ffprobe duration: plain seconds ("1490.9") or a Matroska
+    DURATION tag ("00:24:51.023000000"). None when missing or invalid."""
+    if value is None or value == 'N/A':
+        return None
+    try:
+        text = str(value).strip()
+        if ':' in text:
+            hours, minutes, seconds = text.split(':')
+            secs = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+        else:
+            secs = float(text)
+    except ValueError:
+        return None
+    if secs != secs or secs <= 0 or secs == float('inf'):
+        return None
+    return secs
+
+
+def playable_duration(probe) -> Optional[float]:
+    """Duration of the longest video/audio stream in an ffprobe JSON result
+    (`-show_entries format=duration:stream=codec_type,duration
+    :stream_tags=DURATION`). Subtitle/data/attachment streams are ignored.
+    Falls back to the container duration when no A/V stream reports one.
+    """
+    if not isinstance(probe, dict):
+        return None
+    av = []
+    for stream in probe.get('streams') or []:
+        if not isinstance(stream, dict):
+            continue
+        if stream.get('codec_type') not in ('video', 'audio'):
+            continue
+        secs = _probe_seconds(stream.get('duration'))
+        if secs is None:
+            secs = _probe_seconds((stream.get('tags') or {}).get('DURATION'))
+        if secs is not None:
+            av.append(secs)
+    if av:
+        return max(av)
+    return _probe_seconds((probe.get('format') or {}).get('duration'))
 
 
 class ProcessManager:
@@ -166,20 +210,30 @@ class ProcessManager:
             return False
 
     def _get_video_duration(self, video_path):
-        """Extract video duration in seconds using ffprobe."""
+        """Playable duration in seconds, measured with ffprobe.
+
+        Uses the longest video/audio stream, not the container duration:
+        a subtitle track that runs past the picture inflates the container
+        duration, and the broadcast schedule would then seek past the real
+        end of the file (mpv hits EOF at once and the channel reload-loops).
+        """
         try:
             result = subprocess.run(
                 ['ffprobe', '-v', 'quiet', '-print_format', 'json',
-                 '-show_format', video_path],
+                 '-show_entries',
+                 'format=duration:stream=codec_type,duration'
+                 ':stream_tags=DURATION',
+                 video_path],
                 capture_output=True,
                 text=True,
                 timeout=10
             )
             if result.returncode == 0:
-                import json
-                data = json.loads(result.stdout)
-                return float(data['format']['duration'])
-        except Exception as e:
+                duration = playable_duration(json.loads(result.stdout))
+                if duration is not None:
+                    return duration
+                log.warning('ffprobe gave no duration path=%s', video_path)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
             log.warning('ffprobe failed path=%s err=%s', video_path, e)
 
         # Fallback: parse from filename
