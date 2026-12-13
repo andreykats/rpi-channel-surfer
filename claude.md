@@ -157,7 +157,7 @@ input_driver = "udev"
 
 - **Active-HIGH** logic; pulse width 30 ms with 30 ms gap between pulses
 - Encoder thread publishes `(target_band, target_freq)` to `_relay_target_slot` (a `LatestSlot`); the **relay executor** thread takes the latest target and computes the minimum pulse train against tracked hardware state. Burst spins coalesce — no queued backlog.
-- Band-settle is a literal `time.sleep(BAND_SETTLE_S)` (1.7 s) inside the executor between band-pulse and freq-pulse phases. The modulator commits a band change 1.25–1.5 s after the last band press; freq presses sent earlier silently change the *old* band. Band presses below ~20 ms on-time don't register.
+- Band-settle is a literal `time.sleep(BAND_SETTLE_S)` (2.0 s) inside the executor between band-pulse and freq-pulse phases. After the last band press, freq presses first change the *old* band (≤1.0 s), then get dropped for a variable window that has run past 1.8 s — 1.7 s lost presses in a real sweep. Band presses below ~20 ms on-time don't register.
 - State persisted to `/var/lib/video_looper/previous_values.pkl` (configurable via `[encoder] state_file`).
 
 ### Band System
