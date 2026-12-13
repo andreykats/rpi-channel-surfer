@@ -3,9 +3,14 @@
 // `tMax = max(channel total_duration over all channels)`. Channels
 // shorter than tMax show blank tail space.
 // Every channel shares the broadcast clock but loops on its own length,
-// so each row has its own playhead at `elapsed % channel_total`. The
-// ruler grabber shows (and scrubs) the shared clock modulo tMax, which
-// lines up with the longest channel's playhead.
+// so each row has its own playhead at `(elapsed + offset) % channel_total`,
+// where `offset` is that channel's saved scrub offset.
+//
+// Two interaction modes, driven by the global pause:
+//   - Playing: dragging across a row scrubs that channel only. Clip
+//     drag/drop, library drops and right-click eject are locked.
+//   - Paused: rows are editable (drag to reorder/move, drop from the
+//     library, right-click to eject); scrubbing is off.
 //
 // Playlist entries arrive from the server (filename-based, schema v4
 // central) and are decorated client-side into:
@@ -35,16 +40,16 @@ function ChannelTimeline({
   channels, playlists, positionsByChannel, currentChannel,
   broadcastElapsedSec,
   mountRoot, onSavePlaylist, onMovePoolFileToChannel, renderChannelHeader,
-  timelineScale, onTimelineScaleChange, onSeek,
+  timelineScale, onTimelineScaleChange, paused, channelOffsets, onSeekChannel,
 }) {
   const dragRef = React.useRef(null);
   const [clipMenu, setClipMenu] = React.useState(null);
   const [rulerMenu, setRulerMenu] = React.useState(null);
-  // Active scrub drag of the playhead grabber. Null when idle.
-  // { rect: DOMRect, frac: 0..1 } — `rect` is the .tl-ruler-ticks bbox
-  // captured at mousedown; `frac` is the live cursor fraction.
+  // Active per-row scrub while playing. Null when idle.
+  // { ch, totalSec, rowEl, posSec } — `rowEl` is the .tl-row being
+  // scrubbed; `posSec` is the live cursor position in that channel's loop.
   const [scrub, setScrub] = React.useState(null);
-  const ticksRef = React.useRef(null);
+  const editable = !!paused;
 
   React.useEffect(() => {
     if (!clipMenu && !rulerMenu) return;
@@ -104,44 +109,44 @@ function ChannelTimeline({
     return out;
   }, [effectiveTMax, tickStep]);
 
-  // Grabber position on the ruler: shared clock modulo tMax.
   const elapsedSafe = (typeof broadcastElapsedSec === 'number'
                        && isFinite(broadcastElapsedSec))
     ? Math.max(0, broadcastElapsedSec) : 0;
-  const clockFrac = tMax > 0 ? (elapsedSafe % tMax) / tMax : 0;
-  // While scrubbing, render at the cursor's fraction; otherwise track
-  // the broadcast clock.
-  const playheadFrac = scrub ? scrub.frac : clockFrac;
-  // Clock fed to the per-row playheads. Mid-scrub it previews the
-  // elapsed value the seek will commit (frac * tMax).
-  const rowClockSec = scrub ? scrub.frac * tMax : elapsedSafe;
 
-  // Scrub drag: grabber-driven seek of the broadcast clock. Mousedown
-  // arms a drag; mousemove updates frac (re-reading the ruler bbox so
-  // mid-drag scrolls don't skew the cursor mapping); mouseup commits
-  // via onSeek and clears state.
-  const onGrabberMouseDown = (e) => {
-    if (tMax <= 0 || !ticksRef.current) return;
-    if (e.button !== 0) return;
-    e.preventDefault();
-    setScrub({ frac: clockFrac });
+  // Cursor x within a row → position in that channel's loop, clamped to
+  // the channel's content (the blank tail past it maps to the last frame).
+  const rowPosFromEvent = (clientX, rowEl, totalSec) => {
+    const rect = rowEl.getBoundingClientRect();
+    const sec = (clientX - rect.left) / pxPerSec;
+    return Math.max(0, Math.min(totalSec - 0.5, sec));
   };
 
+  const onRowMouseDown = (e, chanNum) => {
+    if (editable || e.button !== 0) return;
+    const totalSec = channelTotals[chanNum] || 0;
+    if (totalSec <= 0) return;
+    e.preventDefault();
+    const rowEl = e.currentTarget;
+    setScrub({
+      ch: chanNum, totalSec, rowEl,
+      posSec: rowPosFromEvent(e.clientX, rowEl, totalSec),
+    });
+  };
+
+  const scrubRef = React.useRef(null);
+  scrubRef.current = scrub;
+  const scrubActive = !!scrub;
   React.useEffect(() => {
-    if (!scrub) return;
+    if (!scrubActive) return;
     const onMove = (ev) => {
-      const el = ticksRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const w = rect.width || 1;
-      const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / w));
-      setScrub(s => (s ? { ...s, frac } : s));
+      setScrub(s => (s ? {
+        ...s, posSec: rowPosFromEvent(ev.clientX, s.rowEl, s.totalSec),
+      } : s));
     };
     const onUp = () => {
-      setScrub(s => {
-        if (s && onSeek) onSeek(s.frac * tMax);
-        return null;
-      });
+      const s = scrubRef.current;
+      setScrub(null);
+      if (s && onSeekChannel) onSeekChannel(s.ch, s.posSec, s.totalSec);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
@@ -149,10 +154,17 @@ function ChannelTimeline({
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [scrub, tMax, onSeek]);
+  }, [scrubActive, onSeekChannel, pxPerSec]);
+
+  // Resuming/pausing mid-scrub cancels the scrub.
+  React.useEffect(() => { setScrub(null); }, [paused]);
 
   const onDragOverRow = (e, chanNum, items) => {
     e.preventDefault();
+    if (!editable) {
+      e.dataTransfer.dropEffect = 'none';
+      return;
+    }
     const d = dragRef.current;
     if (!d) return;
     const draggingNes = d.fileType === 'nes';
@@ -184,6 +196,10 @@ function ChannelTimeline({
 
   const onDropRow = async (e, chanNum) => {
     e.preventDefault();
+    if (!editable) {
+      dragRef.current = null;
+      return;
+    }
     const d = dragRef.current;
     if (!d) return;
     const items = playlists[chanNum] || [];
@@ -216,7 +232,6 @@ function ChannelTimeline({
           <div className="tl-ruler">
             <div className="tl-ruler-corner" />
             <div
-              ref={ticksRef}
               className="tl-ruler-ticks"
               style={{ width: totalPx }}
               onContextMenu={(e) => {
@@ -231,14 +246,6 @@ function ChannelTimeline({
                   <span className="tl-tick-label">{fmtTickLabel(s)}</span>
                 </div>
               ))}
-              {tMax > 0 && (
-                <div
-                  className={`tl-grabber${scrub ? ' is-scrubbing' : ''}`}
-                  style={{ left: playheadFrac * totalPx }}
-                  onMouseDown={onGrabberMouseDown}
-                  title="DRAG TO SCRUB BROADCAST CLOCK"
-                />
-              )}
             </div>
           </div>
 
@@ -248,7 +255,8 @@ function ChannelTimeline({
               const isNesRow = items.some(i => i.fileType === 'nes');
               const drag = dragRef.current;
               let dragInvalid = false;
-              if (drag && drag.fileType !== undefined) {
+              const dragLocked = !editable && !!drag;
+              if (editable && drag && drag.fileType !== undefined) {
                 const draggingNes = drag.fileType === 'nes';
                 if (draggingNes && items.length > 0
                     && !(drag.source === 'timeline' && drag.originChan === ch.num)) {
@@ -264,8 +272,9 @@ function ChannelTimeline({
                 <div key={ch.num} className={`tl-row-wrap${isCurrent ? ' is-current' : ''}`}>
                   {renderChannelHeader && renderChannelHeader(ch.num)}
                   <div
-                    className={`tl-row${isNesRow ? ' nes-row' : ''}${dragInvalid ? ' drop-invalid' : ''}`}
+                    className={`tl-row${isNesRow ? ' nes-row' : ''}${dragInvalid ? ' drop-invalid' : ''}${dragLocked ? ' drop-locked' : ''}${editable ? ' edit-mode' : ' scrub-mode'}${scrub && scrub.ch === ch.num ? ' is-scrubbing' : ''}`}
                     style={{ width: totalPx }}
+                    onMouseDown={(e) => onRowMouseDown(e, ch.num)}
                     onDragOver={(e) => onDragOverRow(e, ch.num, items)}
                     onDrop={(e) => onDropRow(e, ch.num)}>
                     {items.map((entry, i) => {
@@ -279,9 +288,11 @@ function ChannelTimeline({
                           isNes={isNesClip}
                           colorStripe={palette ? palette.stripe : null}
                           colorBg={palette ? palette.bg : null}
+                          editable={editable}
                           onContextMenu={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
+                            if (!editable) return;
                             setClipMenu({
                               x: e.clientX, y: e.clientY,
                               entry, chan: ch.num,
@@ -305,10 +316,12 @@ function ChannelTimeline({
                     )}
                     {channelTotals[ch.num] > 0 && (
                       <RowPlayhead
-                        clockSec={rowClockSec}
-                        totalSec={channelTotals[ch.num]}
+                        posSec={scrub && scrub.ch === ch.num
+                          ? scrub.posSec
+                          : (elapsedSafe + (channelOffsets[ch.num] || 0))
+                            % channelTotals[ch.num]}
                         pxPerSec={pxPerSec}
-                        scrubbing={!!scrub}
+                        scrubbing={!!scrub && scrub.ch === ch.num}
                       />
                     )}
                   </div>
@@ -347,11 +360,10 @@ function ChannelTimeline({
   );
 }
 
-// Per-channel playhead at `clockSec % totalSec`. When the channel wraps
-// back to its first entry, bump a key so React remounts the element
-// instead of animating backwards across the row.
-function RowPlayhead({ clockSec, totalSec, pxPerSec, scrubbing }) {
-  const posSec = clockSec % totalSec;
+// Per-channel playhead at `posSec` within the channel's loop. When the
+// position moves backwards (loop wrap or a seek), bump a key so React
+// remounts the element instead of animating backwards across the row.
+function RowPlayhead({ posSec, pxPerSec, scrubbing }) {
   const prevRef = React.useRef(posSec);
   const wrapKeyRef = React.useRef(0);
   if (!scrubbing && posSec < prevRef.current - 0.001) {
@@ -375,17 +387,19 @@ function clipPxWidth(entry, pxPerSec) {
   return Math.max(8, dur * pxPerSec);
 }
 
-function ClipBlock({ entry, width, isNes, colorStripe, colorBg, onContextMenu, onDragStart }) {
+function ClipBlock({ entry, width, isNes, colorStripe, colorBg, editable, onContextMenu, onDragStart }) {
   const tooSmall = width < 60;
   if (isNes) {
     return (
       <div
         className="clip clip-nes"
-        draggable
-        onDragStart={onDragStart}
+        draggable={editable}
+        onDragStart={editable ? onDragStart : undefined}
         onContextMenu={onContextMenu}
         style={{ width }}
-        title={`${entry.displayName} — interactive ROM (right-click to eject)`}>
+        title={editable
+          ? `${entry.displayName} — interactive ROM (right-click to eject)`
+          : `${entry.displayName} — interactive ROM (pause to edit)`}>
         <div className="clip-nes-body">
           <span className="clip-nes-badge">NES</span>
           <span className="clip-nes-name">{entry.displayName}</span>
@@ -400,8 +414,8 @@ function ClipBlock({ entry, width, isNes, colorStripe, colorBg, onContextMenu, o
   return (
     <div
       className="clip"
-      draggable
-      onDragStart={onDragStart}
+      draggable={editable}
+      onDragStart={editable ? onDragStart : undefined}
       onContextMenu={onContextMenu}
       style={style}
       title={`${entry.displayName} — ${fmtDur(entry.durationSec)}`}>

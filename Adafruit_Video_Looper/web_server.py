@@ -490,6 +490,7 @@ def _build_state_snapshot(pm) -> dict:
     central_channels = _read_central(pm)['channels']
 
     if bm is not None:
+        offsets = bm.channel_offsets()
         for ch_num, pl in bm._channel_playlists.items():
             entries = [{
                 'filename': (_rel_under_usb(m.target, usb_root)
@@ -522,6 +523,7 @@ def _build_state_snapshot(pm) -> dict:
             ch_meta = central_channels.get(ch_num) or {}
             channels[str(ch_num)] = {
                 'totalDurationSec': loop_total,
+                'offsetSec': offsets.get(ch_num, 0.0),
                 'current': cur,
                 'entries': entries,
                 'name': ch_meta.get('name'),
@@ -536,15 +538,13 @@ def _build_state_snapshot(pm) -> dict:
             except (configparser.NoSectionError, configparser.NoOptionError):
                 cfg[section][k] = None
 
-    broadcast_start = pm._broadcast_start_time
     return {
         'currentChannel': pm._current_channel,
         'playbackStopped': pm._playback_stopped,
         'activePlayer': _active_kind(pm),
-        'broadcastStartTime': broadcast_start,
-        'broadcastElapsedSec': max(0.0, time.time() - broadcast_start),
+        'paused': pm._clock.paused,
+        'broadcastElapsedSec': pm._clock.elapsed(),
         'broadcast': {
-            'startTime': broadcast_start,
             'channels': channels,
         },
         'mountRoots': _usb_roots(),
@@ -1297,51 +1297,85 @@ async def post_reboot_handler(request: Request):
 
 
 async def post_broadcast_reset_handler(request: Request):
-    """Snap T0 to now and re-launch the current channel from offset 0.
+    """Restart the broadcast clock at 0 and clear every channel's scrub
+    offset; the current channel re-launches from the top.
 
     Returns 409 in legacy/sequential mode (no broadcast manager).
     """
     pm = request.app.state.pm
     broker: Broker = request.app.state.broker
-    T0 = pm.reset_broadcast()
-    if T0 is None:
+    if not pm.reset_broadcast():
         return JSONResponse(
             {'ok': False, 'error': 'broadcast-mode-disabled'},
             status_code=409,
         )
-    log.info('broadcast reset via web UI; new T0=%.3f', T0)
+    elapsed = pm._clock.elapsed()
+    log.info('broadcast reset via web UI')
     broker.publish({'type': 'broadcast.reset', 'ts': time.time(),
-                    'startTime': T0})
-    return JSONResponse({'ok': True, 'startTime': T0})
+                    'elapsedSec': elapsed, 'paused': pm._clock.paused})
+    return JSONResponse({'ok': True, 'elapsedSec': elapsed})
 
 
-async def post_broadcast_seek_handler(request: Request):
-    """Shift T0 so the broadcast clock reads `elapsedSec` now, and
-    re-launch the current channel from the new offset.
-    """
+async def post_broadcast_pause_handler(request: Request):
+    """Pause or resume the whole broadcast. Body: {"paused": bool}."""
     pm = request.app.state.pm
     broker: Broker = request.app.state.broker
     try:
         body = await request.json()
-        elapsed = float(body.get('elapsedSec', 0.0))
-    except (ValueError, TypeError, json.JSONDecodeError):
+    except (ValueError, json.JSONDecodeError):
         return JSONResponse({'ok': False, 'error': 'bad-request'},
                             status_code=400)
-    if not (0.0 <= elapsed < 86400 * 365):
-        return JSONResponse({'ok': False, 'error': 'out-of-range'},
+    paused = body.get('paused') if isinstance(body, dict) else None
+    if not isinstance(paused, bool):
+        return JSONResponse({'ok': False, 'error': 'paused-must-be-bool'},
                             status_code=400)
-    T0 = pm.seek_broadcast(elapsed)
-    if T0 is None:
+    if not pm.set_paused(paused):
         return JSONResponse(
             {'ok': False, 'error': 'broadcast-mode-disabled'},
             status_code=409,
         )
-    log.info('broadcast seek via web UI; elapsedSec=%.3f new T0=%.3f',
-             elapsed, T0)
-    broker.publish({'type': 'broadcast.seek', 'ts': time.time(),
-                    'startTime': T0, 'elapsedSec': elapsed})
-    return JSONResponse({'ok': True, 'startTime': T0,
+    elapsed = pm._clock.elapsed()
+    log.info('broadcast %s via web UI at %.3fs',
+             'paused' if paused else 'resumed', elapsed)
+    broker.publish({'type': 'broadcast.pause', 'ts': time.time(),
+                    'paused': paused, 'elapsedSec': elapsed})
+    return JSONResponse({'ok': True, 'paused': paused,
                          'elapsedSec': elapsed})
+
+
+async def post_channel_seek_handler(request: Request):
+    """Scrub one channel to a point in its own loop, leaving the other
+    channels alone. Body: {"loopPositionSec": number}. The offset is
+    saved to the USB drive so it survives restarts.
+    """
+    pm = request.app.state.pm
+    broker: Broker = request.app.state.broker
+    try:
+        ch = int(request.path_params['ch'])
+        body = await request.json()
+        raw = body.get('loopPositionSec') if isinstance(body, dict) else None
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError('loopPositionSec must be a number')
+        position = float(raw)
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return JSONResponse({'ok': False, 'error': 'bad-request'},
+                            status_code=400)
+    if not 1 <= ch <= 13:
+        return JSONResponse({'ok': False, 'error': 'channel-out-of-range'},
+                            status_code=400)
+    try:
+        offset = await asyncio.to_thread(pm.seek_channel, ch, position)
+    except ValueError as e:
+        return JSONResponse({'ok': False, 'error': str(e)}, status_code=400)
+    except OSError as e:
+        log.warning('channel %d seek could not be saved: %s', ch, e)
+        return JSONResponse({'ok': False, 'error': 'save-failed'},
+                            status_code=500)
+    log.info('channel %d seek via web UI to %.3fs (offset %.3fs)',
+             ch, position, offset)
+    broker.publish({'type': 'channel.seek', 'ts': time.time(),
+                    'channel': ch, 'offsetSec': offset})
+    return JSONResponse({'ok': True, 'channel': ch, 'offsetSec': offset})
 
 
 def _schedule_command(cmd, delay_s: float = 0.25):
@@ -1437,6 +1471,7 @@ async def _emit_positions(pm, broker: Broker):
         mpv_pos, _ = await asyncio.to_thread(query_mpv_position)
 
     channels_data = {}
+    offsets = bm.channel_offsets()
     for ch_num, pl in bm._channel_playlists.items():
         if pl is None or pl.length() == 0:
             continue
@@ -1460,12 +1495,14 @@ async def _emit_positions(pm, broker: Broker):
             'durationSec': movie.duration,
             'loopPositionSec': cumulative + seek,
             'loopDurationSec': loop_total,
+            'offsetSec': offsets.get(ch_num, 0.0),
         }
     broker.publish({
         'type': 'state.positions',
         'ts': time.time(),
         'channels': channels_data,
-        'broadcastElapsedSec': max(0.0, time.time() - pm._broadcast_start_time),
+        'paused': pm._clock.paused,
+        'broadcastElapsedSec': pm._clock.elapsed(),
     })
 
 
@@ -1497,7 +1534,8 @@ def create_app(pm) -> Starlette:
         Route('/api/config', post_config_handler, methods=['POST']),
         Route('/api/system/reboot', post_reboot_handler, methods=['POST']),
         Route('/api/broadcast/reset', post_broadcast_reset_handler, methods=['POST']),
-        Route('/api/broadcast/seek', post_broadcast_seek_handler, methods=['POST']),
+        Route('/api/broadcast/pause', post_broadcast_pause_handler, methods=['POST']),
+        Route('/api/channel/{ch}/seek', post_channel_seek_handler, methods=['POST']),
         WebSocketRoute('/ws', ws_endpoint),
     ]
     if os.path.isdir(WEBUI_DIR):

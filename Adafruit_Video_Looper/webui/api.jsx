@@ -78,7 +78,9 @@ const API = {
   saveConfig: (cfg) => apiPost('/api/config', cfg),
   reboot: () => apiPost('/api/system/reboot', {}),
   resetBroadcast: () => apiPost('/api/broadcast/reset', {}),
-  seekBroadcast: (elapsedSec) => apiPost('/api/broadcast/seek', { elapsedSec }),
+  setPaused: (paused) => apiPost('/api/broadcast/pause', { paused }),
+  seekChannel: (ch, loopPositionSec) =>
+    apiPost(`/api/channel/${ch}/seek`, { loopPositionSec }),
 };
 
 window.API = API;

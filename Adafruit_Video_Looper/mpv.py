@@ -73,6 +73,10 @@ class MPVPlayer:
         """Create an instance of a video player that runs mpv in the background."""
         self._process = None
         self._ipc_sock = None
+        # Broadcast pause flag. mpv's `pause` property is global and
+        # survives loadfile, so IPC loads inherit it; cold starts pass
+        # --pause explicitly.
+        self._paused = False
         self._play_requested_time = 0  # Prevent duplicate plays during startup
         self._startup_grace_until = 0
         # Counter for consecutive idle-active=True observations from the
@@ -267,6 +271,22 @@ class MPVPlayer:
             log.exception('ipc exception: %s', e)
             return False
 
+    def set_paused(self, paused):
+        """Pause or resume playback. The flag is remembered so a later
+        cold start comes up in the same state."""
+        self._paused = bool(paused)
+        if not self._is_process_alive():
+            return
+        if self._ipc_sock is None and not self._connect_ipc(timeout=0.5):
+            log.warning('ipc unavailable; pause=%s applies on next start',
+                        self._paused)
+            return
+        if not self._send_ipc_command_verified('set_property', 'pause',
+                                               self._paused):
+            log.warning('ipc set pause=%s not confirmed', self._paused)
+        else:
+            log.info('pause=%s', self._paused)
+
     def _is_process_alive(self) -> bool:
         """True if mpv is alive (IPC-able), regardless of idle state.
 
@@ -365,6 +385,9 @@ class MPVPlayer:
         # Handle seek position (broadcast mode)
         if seek_position is not None and seek_position > 0:
             args.extend(['--start={}'.format(_fmt_seconds(seek_position))])
+
+        if self._paused:
+            args.extend(['--pause'])
 
         # Handle volume (convert millibels to percentage)
         volume_pct = self._convert_volume(vol)

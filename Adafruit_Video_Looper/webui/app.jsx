@@ -57,6 +57,16 @@ function buildInitialPositions(channelData) {
   return out;
 }
 
+function buildChannelOffsets(channelData) {
+  const out = {};
+  for (const [chStr, info] of Object.entries(channelData || {})) {
+    if (info && typeof info.offsetSec === 'number') {
+      out[parseInt(chStr, 10)] = info.offsetSec;
+    }
+  }
+  return out;
+}
+
 function buildChannelNames(channelData) {
   const out = {};
   for (const [chStr, info] of Object.entries(channelData || {})) {
@@ -75,10 +85,12 @@ function App() {
   const [pool, setPool] = useState(() => flattenPool(initial.pool));
   const [poolTreeRaw, setPoolTreeRaw] = useState(initial.pool);
   const [uploads, setUploads] = useState([]); // [{id, name, sizeBytes, progressPct, status}]
-  // Broadcast clock — anchored to the server's start time. We tick it
+  // Broadcast clock — anchored to the server's elapsed time. We tick it
   // locally in 1 s steps for the +HH:MM:SS display; state.positions
-  // envelopes (every 500 ms) and the broadcast.reset event re-anchor the
-  // baseline so client/server can't drift more than ~1 s.
+  // envelopes (every 500 ms) and broadcast.* events re-anchor the
+  // baseline so client/server can't drift more than ~1 s. While paused
+  // the server clock is frozen, so the local tick holds still too.
+  const [paused, setPaused] = useState(!!initialState.paused);
   const [broadcastBaseline, setBroadcastBaseline] = useState(() => ({
     elapsedSec: initialState.broadcastElapsedSec || 0,
     receivedAt: performance.now(),
@@ -94,6 +106,10 @@ function App() {
   );
   const [channelNames, setChannelNames] = useState(
     () => buildChannelNames(initialState.broadcast.channels)
+  );
+  // Per-channel scrub offsets (seconds added to the shared clock).
+  const [channelOffsets, setChannelOffsets] = useState(
+    () => buildChannelOffsets(initialState.broadcast.channels)
   );
   const [activeUsbRoot, setActiveUsbRoot] = useState(
     initialState.activeUsbRoot || null
@@ -156,12 +172,23 @@ function App() {
   // baseline + wall delta. Updated every second for the +HH:MM:SS
   // readout; the timeline playhead reads broadcastNowSec too.
   useEffect(() => {
+    if (paused) {
+      setBroadcastNowSec(broadcastBaseline.elapsedSec);
+      return undefined;
+    }
     const id = setInterval(() => {
       const dt = (performance.now() - broadcastBaseline.receivedAt) / 1000;
       setBroadcastNowSec(broadcastBaseline.elapsedSec + dt);
     }, 1000);
     return () => clearInterval(id);
-  }, [broadcastBaseline]);
+  }, [broadcastBaseline, paused]);
+
+  const anchorClock = (elapsedSec) => {
+    const e = (typeof elapsedSec === 'number' && isFinite(elapsedSec))
+      ? Math.max(0, elapsedSec) : 0;
+    setBroadcastBaseline({ elapsedSec: e, receivedAt: performance.now() });
+    setBroadcastNowSec(e);
+  };
 
   // ─── WebSocket subscription ───
   useEffect(() => {
@@ -175,10 +202,13 @@ function App() {
             setPlaylists(buildInitialPlaylists(st.broadcast.channels));
             setPositionsByChannel(buildInitialPositions(st.broadcast.channels));
             setChannelNames(buildChannelNames(st.broadcast.channels));
+            setChannelOffsets(buildChannelOffsets(st.broadcast.channels));
             setActiveUsbRoot(st.activeUsbRoot || null);
             setCurrentChannel(st.currentChannel);
             setActivePlayer(st.activePlayer);
             setPlaybackStopped(st.playbackStopped);
+            setPaused(!!st.paused);
+            anchorClock(st.broadcastElapsedSec);
             setConfig(st.config || {});
             setUploadExtensions(st.uploadExtensions || []);
             setPool(flattenPool(p));
@@ -195,18 +225,16 @@ function App() {
         setPlaylists(buildInitialPlaylists(st.broadcast.channels));
         setPositionsByChannel(buildInitialPositions(st.broadcast.channels));
         setChannelNames(buildChannelNames(st.broadcast.channels));
+        setChannelOffsets(buildChannelOffsets(st.broadcast.channels));
         setActiveUsbRoot(st.activeUsbRoot || null);
         setCurrentChannel(st.currentChannel);
         setActivePlayer(st.activePlayer);
         setPlaybackStopped(st.playbackStopped);
+        setPaused(!!st.paused);
         setConfig(st.config || {});
         setUploadExtensions(st.uploadExtensions || []);
         if (typeof st.broadcastElapsedSec === 'number') {
-          setBroadcastBaseline({
-            elapsedSec: st.broadcastElapsedSec,
-            receivedAt: performance.now(),
-          });
-          setBroadcastNowSec(st.broadcastElapsedSec);
+          anchorClock(st.broadcastElapsedSec);
         }
       }),
       ws.subscribe('state.channel', (env) => setCurrentChannel(env.channel)),
@@ -216,39 +244,33 @@ function App() {
       }),
       ws.subscribe('state.positions', (env) => {
         const next = {};
+        const offsets = {};
         for (const [chStr, p] of Object.entries(env.channels || {})) {
-          next[parseInt(chStr, 10)] = p;
+          const ch = parseInt(chStr, 10);
+          next[ch] = p;
+          if (typeof p.offsetSec === 'number') offsets[ch] = p.offsetSec;
         }
         setPositionsByChannel(next);
+        setChannelOffsets(offsets);
+        if (typeof env.paused === 'boolean') setPaused(env.paused);
         if (typeof env.broadcastElapsedSec === 'number') {
-          setBroadcastBaseline({
-            elapsedSec: env.broadcastElapsedSec,
-            receivedAt: performance.now(),
-          });
-          setBroadcastNowSec(env.broadcastElapsedSec);
+          anchorClock(env.broadcastElapsedSec);
         }
       }),
-      ws.subscribe('broadcast.reset', () => {
-        // Snap clock to 0 immediately so the +HH:MM:SS readout and the
-        // timeline playhead start from zero without waiting for the next
+      ws.subscribe('broadcast.reset', (env) => {
+        // Snap clock and offsets immediately so the readout and every row
+        // playhead jump to the start without waiting for the next
         // state.positions envelope.
-        setBroadcastBaseline({
-          elapsedSec: 0,
-          receivedAt: performance.now(),
-        });
-        setBroadcastNowSec(0);
+        setChannelOffsets({});
+        if (typeof env.paused === 'boolean') setPaused(env.paused);
+        anchorClock(env.elapsedSec);
       }),
-      ws.subscribe('broadcast.seek', (env) => {
-        // Re-anchor to the seek target so the playhead doesn't snap
-        // back to the pre-seek position before the next state.positions
-        // envelope arrives.
-        const e = (typeof env.elapsedSec === 'number' && isFinite(env.elapsedSec))
-          ? Math.max(0, env.elapsedSec) : 0;
-        setBroadcastBaseline({
-          elapsedSec: e,
-          receivedAt: performance.now(),
-        });
-        setBroadcastNowSec(e);
+      ws.subscribe('broadcast.pause', (env) => {
+        setPaused(!!env.paused);
+        anchorClock(env.elapsedSec);
+      }),
+      ws.subscribe('channel.seek', (env) => {
+        setChannelOffsets(prev => ({ ...prev, [env.channel]: env.offsetSec }));
       }),
       ws.subscribe('playlist.changed', (env) => {
         API.getPlaylist(env.channel).then(({ entries, name }) => {
@@ -530,7 +552,7 @@ function App() {
   const bcastSec = broadcastNowSec;
 
   const handleResetBroadcast = async () => {
-    if (!window.confirm('Restart the broadcast clock? All channels will jump back to the start of their playlists.')) return;
+    if (!window.confirm('Restart the broadcast clock? All channels will jump back to the start of their playlists, and per-channel scrub positions are cleared.')) return;
     try {
       await API.resetBroadcast();
     } catch (e) {
@@ -539,19 +561,38 @@ function App() {
     }
   };
 
-  const handleSeekBroadcast = async (elapsedSec) => {
-    const target = Math.max(0, Number(elapsedSec) || 0);
-    // Optimistic re-anchor: the broadcast.seek WS event will repeat
-    // this once the server commits, but doing it here keeps the
-    // playhead from snapping back during the round-trip.
-    setBroadcastBaseline({
-      elapsedSec: target,
-      receivedAt: performance.now(),
-    });
-    setBroadcastNowSec(target);
+  const handleTogglePause = async () => {
+    const next = !paused;
+    setPaused(next);  // Optimistic; broadcast.pause re-anchors the clock.
     try {
-      await API.seekBroadcast(target);
+      const res = await API.setPaused(next);
+      anchorClock(res.elapsedSec);
     } catch (e) {
+      setPaused(!next);
+      const detail = e.detail && e.detail.error ? e.detail.error : e.message;
+      window.alert((next ? 'Pause' : 'Resume') + ' failed: ' + detail);
+    }
+  };
+
+  // Scrub one channel to `loopPositionSec` within its own loop. The
+  // optimistic offset keeps the row playhead from snapping back during
+  // the round-trip; channel.seek then delivers the server's value.
+  const handleSeekChannel = async (ch, loopPositionSec, loopTotalSec) => {
+    const prevOffset = channelOffsets[ch];
+    if (loopTotalSec > 0) {
+      const off = ((loopPositionSec - broadcastNowSec) % loopTotalSec
+                   + loopTotalSec) % loopTotalSec;
+      setChannelOffsets(prev => ({ ...prev, [ch]: off }));
+    }
+    try {
+      const res = await API.seekChannel(ch, loopPositionSec);
+      setChannelOffsets(prev => ({ ...prev, [ch]: res.offsetSec }));
+    } catch (e) {
+      setChannelOffsets(prev => {
+        const next = { ...prev };
+        if (prevOffset === undefined) delete next[ch]; else next[ch] = prevOffset;
+        return next;
+      });
       const detail = e.detail && e.detail.error ? e.detail.error : e.message;
       window.alert('Seek failed: ' + detail);
     }
@@ -637,7 +678,7 @@ function App() {
           <div className="led-bank">
             <LED on={true} color="green" label="PWR" />
             <LED on={wsState === 'open'} color="green" label="NET" />
-            <LED on={!!activePlayer && !playbackStopped} color="red" label="AIR" />
+            <LED on={!!activePlayer && !playbackStopped && !paused} color="red" label="AIR" />
             <LED on={wsState === 'open'} color="green" label="WS" />
           </div>
           <div className="phosphor-display">
@@ -657,7 +698,12 @@ function App() {
 
         <div className="chassis-top-r">
           <div className="transport">
-            <HwButton label="▶ PLAY" color="green"
+            <HwButton label={paused ? '▶ PLAY' : '❚❚ PAUSE'}
+              color={paused ? 'green' : 'orange'}
+              lit={paused}
+              onClick={handleTogglePause}
+              disabled={restarting} />
+            <HwButton label="⏮ RESTART" color="beige"
               onClick={handleResetBroadcast}
               disabled={restarting} />
             <HwButton label="● REBOOT" color="red" onClick={() => {
@@ -701,7 +747,9 @@ function App() {
               <EngravedLabel size="sm">CHANNEL</EngravedLabel>
             </div>
             <div className="tl-corner-r">
-              <EngravedLabel size="sm">BROADCAST TIMECODE — SHARED CLOCK</EngravedLabel>
+              <EngravedLabel size="sm">{paused
+                ? 'PAUSED — EDIT MODE'
+                : 'BROADCAST TIMECODE — DRAG A ROW TO SCRUB'}</EngravedLabel>
             </div>
           </div>
 
@@ -715,10 +763,12 @@ function App() {
               currentChannel={currentChannel}
               mountRoot={mountRoot}
               broadcastElapsedSec={broadcastNowSec}
+              paused={paused}
+              channelOffsets={channelOffsets}
               onSavePlaylist={handleSavePlaylist}
               onMovePoolFileToChannel={handleAddPoolItem}
               renderChannelHeader={renderChannelHeader}
-              onSeek={handleSeekBroadcast}
+              onSeekChannel={handleSeekChannel}
             />
           </div>
 
@@ -727,7 +777,9 @@ function App() {
               {[...Array(40)].map((_,i) => <span key={i} />)}
             </div>
             <div className="vent-info">
-              <EngravedLabel size="xs">DRAG FROM LIBRARY TO ADD · DRAG TO MOVE BETWEEN CHANNELS · RIGHT-CLICK CLIP TO EJECT</EngravedLabel>
+              <EngravedLabel size="xs">{paused
+                ? 'DRAG FROM LIBRARY TO ADD · DRAG TO MOVE BETWEEN CHANNELS · RIGHT-CLICK CLIP TO EJECT'
+                : 'DRAG ACROSS A CHANNEL ROW TO SCRUB · PAUSE TO EDIT PLAYLISTS'}</EngravedLabel>
               <span className="vent-serial">CHANGES CHANNEL VIA TV TUNER</span>
             </div>
           </div>

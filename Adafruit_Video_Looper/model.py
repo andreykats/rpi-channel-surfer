@@ -3,6 +3,7 @@
 # License: GNU GPLv2, see LICENSE.txt
 import os
 import random
+import time
 from dataclasses import dataclass
 from os.path import basename
 from typing import Optional, Union
@@ -153,19 +154,89 @@ class BroadcastSelection:
     loop_position: Optional[float] = None
 
 
+class BroadcastClock:
+    """Shared broadcast clock that can be paused.
+
+    State is one immutable `(start_time, paused_at)` tuple swapped with a
+    single assignment, so readers on any thread see a consistent pair
+    without a lock. Writers run on the web thread only.
+    """
+
+    def __init__(self, start_time=None):
+        self._state = (time.time() if start_time is None else start_time,
+                       None)
+
+    def elapsed(self):
+        """Seconds of broadcast time; frozen while paused."""
+        start, paused_at = self._state
+        now = paused_at if paused_at is not None else time.time()
+        return max(0.0, now - start)
+
+    @property
+    def paused(self):
+        return self._state[1] is not None
+
+    def pause(self):
+        start, paused_at = self._state
+        if paused_at is None:
+            self._state = (start, time.time())
+
+    def resume(self):
+        """Continue from the paused instant by shifting the start time
+        forward by however long the clock was paused."""
+        start, paused_at = self._state
+        if paused_at is not None:
+            now = time.time()
+            self._state = (start + (now - paused_at), None)
+
+    def reset(self):
+        """Restart at elapsed 0, keeping the current paused state."""
+        now = time.time()
+        self._state = (now, now if self.paused else None)
+
+
 class BroadcastChannelManager:
     """Manages broadcast TV-style channels on one shared clock.
 
     Every channel reads the same broadcast clock, but loops on its own
     content length: a short channel wraps back to its first entry as soon
-    as its content ends, independent of the other channels.
+    as its content ends, independent of the other channels. A per-channel
+    offset (set by scrubbing that channel in the web UI) shifts one
+    channel's position without moving the others.
     """
 
-    def __init__(self, broadcast_start_time, num_channels=13):
+    def __init__(self, clock, channel_offsets=None, num_channels=13):
         self._channel_playlists = {}  # Dict: channel_num -> Playlist
         self._channel_durations = {}  # Dict: channel_num -> total_duration
-        self._broadcast_start_time = broadcast_start_time  # time.time() when app started
+        self._clock = clock
+        # channel_num -> seconds added to the clock for that channel.
+        # Replaced wholesale on change (copy-on-write) so readers on other
+        # threads never see a half-updated dict.
+        self._channel_offsets = dict(channel_offsets or {})
         self._default_playlist = None
+
+    def channel_offsets(self):
+        return dict(self._channel_offsets)
+
+    def set_channel_offsets(self, offsets):
+        self._channel_offsets = dict(offsets)
+
+    def channel_loop_position(self, channel_num):
+        """Position within the channel's own loop, or None if it has no
+        timed content (empty or ROM-only)."""
+        total = self._channel_durations.get(channel_num, 0)
+        if total <= 0:
+            return None
+        offset = self._channel_offsets.get(channel_num, 0.0)
+        return (self._clock.elapsed() + offset) % total
+
+    def offset_for_loop_position(self, channel_num, loop_position):
+        """Offset that puts the channel at `loop_position` right now."""
+        total = self._channel_durations.get(channel_num, 0)
+        if total <= 0:
+            raise ValueError('channel {0} has no timed content'.format(
+                channel_num))
+        return (loop_position - self._clock.elapsed()) % total
 
     def set_channel_playlist(self, channel_num, playlist):
         """Associate a playlist with a channel number (1-13)."""
@@ -191,22 +262,14 @@ class BroadcastChannelManager:
         Returns:
             BroadcastSelection, with movie=None if channel empty.
         """
-        import time
-
         playlist = self.get_playlist(channel_num)
         if playlist.length() == 0:
             return BroadcastSelection(None, 0)
 
-        # Get elapsed broadcast time
-        broadcast_time = time.time() - self._broadcast_start_time
-
-        # This channel's own loop length (ROM-only channels are 0)
-        total_duration = self._channel_durations.get(channel_num, 0)
-        if total_duration == 0:
+        # Position within this channel's own loop (None for ROM-only)
+        position_in_loop = self.channel_loop_position(channel_num)
+        if position_in_loop is None:
             return BroadcastSelection(playlist._movies[0], 0, loop_position=0)
-
-        # Calculate position within this channel's loop
-        position_in_loop = broadcast_time % total_duration
 
         # Find which video contains this position
         cumulative_time = 0

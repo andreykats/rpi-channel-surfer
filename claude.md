@@ -73,7 +73,9 @@ Five scenarios live under `tools/scenarios/`: `slow`, `rapid_spin`, `cross_band`
 | `Adafruit_Video_Looper/retroarch.py` | RetroArch emulator wrapper (NES ROMs via Nestopia core) |
 | `Adafruit_Video_Looper/usb_drive.py` | USB drive file reader with pyudev monitoring |
 | `Adafruit_Video_Looper/directory.py` | Local directory file reader |
-| `Adafruit_Video_Looper/playlist_io.py` | Atomic read/write of `<channel>/playlist.json` |
+| `Adafruit_Video_Looper/playlist_io.py` | Atomic read/write of the central `playlist.json` |
+| `Adafruit_Video_Looper/broadcast_state.py` | Per-channel scrub offsets in `<usb>/broadcast_state.json` |
+| `Adafruit_Video_Looper/atomic_json.py` | Temp-file + fsync + rename JSON writer shared by the two above |
 | `Adafruit_Video_Looper/web_server.py` | Starlette app + uvicorn thread; REST + `/ws` for the UI |
 | `Adafruit_Video_Looper/webui/` | Static frontend (HTML + JSX in-browser Babel + CSS) |
 | `assets/video_looper.ini` | Default configuration template |
@@ -94,7 +96,9 @@ Five scenarios live under `tools/scenarios/`: `slow`, `rapid_spin`, `cross_band`
 - **Trigger**: USB drive contains numbered folders `1/` through `13/`
 - Each folder = one channel with its own playlist
 - **Synchronized playback**: All channels share a global start time
-- **Independent loops**: each channel wraps back to its first entry as soon as its own content ends (`elapsed % channel_duration`) — short channels don't wait for longer ones. No filler is inserted.
+- **Independent loops**: each channel wraps back to its first entry as soon as its own content ends (`(elapsed + offset) % channel_duration`) — short channels don't wait for longer ones. No filler is inserted.
+- **Per-channel offsets**: scrubbing a row in the web UI sets that channel's offset only; offsets persist in `<usb>/broadcast_state.json` and are cleared by RESTART.
+- **Global pause**: `BroadcastClock` (owned by `ProcessManager`, survives playlist rebuilds) freezes while paused; mpv is paused via IPC. RetroArch keeps running. Pause is not persisted across looper restarts.
 - Switching channels seeks to correct position based on elapsed broadcast time
 - Uses `BroadcastChannelManager` class to calculate positions
 - **Playlist source**: if `<channel>/playlist.json` exists, channel order + repeats come from it. Otherwise the folder is scanned alphabetically (legacy behavior). The web UI is the editor — no manual JSON editing required.
@@ -171,6 +175,7 @@ Main application class. Owns the worker; **main thread does not launch players**
 - Owns two `LatestSlot`s sharing one wake event:
   - `_channel_intent_slot: ChannelIntent` (encoder publishes; reasons `'startup' | 'channel'`)
   - `_eov_intent_slot: EovIntent` (main publishes when no player is playing)
+  - `_pause_intent_slot: PauseIntent` (web publishes; worker applies `set_paused` to mpv before any launch)
 - `_channel_worker` is the **sole owner of `self._active_player`** and the only caller of `_play_movie`. Drains channel-first so it always wins over eov on contention. Channel intents pass through a 150 ms settle window — fast encoder spins fold into one launch on the final value.
 - Main loop just polls `is_playing()`, posts eov intents (idempotent via `_eov_pending` flag cleared by worker on consume), and watches the file reader for USB inserts.
 - `run()` wraps the loop in `try/finally` that signals `_stop_event`, calls `ChannelSwitcher.stop()`, drains players, then `GPIO.cleanup()`.
@@ -225,7 +230,7 @@ Single Python process, five threads (with web UI enabled). GIL means only one th
 - **`encoder`** (`ChannelSwitcher.start`): polls the encoder backend at ~5 ms, publishes `ChannelIntent` to `_channel_intent_slot` and `(band, freq)` to `_relay_target_slot` on changes.
 - **`channel_worker`** (`ProcessManager._channel_worker`): waits on the shared worker wake event, takes channel-intent first then eov-intent then playlist-intent, applies the 150 ms settle window for channel intents, then calls `_play_movie`. Sole owner of subprocess spawns.
 - **`relay_executor`** (`ChannelSwitcher._relay_executor`): waits on `_relay_wake`, takes latest target, computes min pulse train, drives GPIO. Re-takes after each train so mid-train target changes are absorbed.
-- **`web`** (`web_server.start_web_thread`): runs uvicorn for the Starlette app. Reads `pm` state, publishes `PlaylistIntent` to `_playlist_intent_slot` after a successful playlist write. Never publishes channel intents — the encoder is authoritative.
+- **`web`** (`web_server.start_web_thread`): runs uvicorn for the Starlette app. Reads `pm` state, publishes `PlaylistIntent` to `_playlist_intent_slot` after a successful playlist write, and `PauseIntent` to `_pause_intent_slot` on pause/resume. Never switches channels — the encoder is authoritative (a channel seek only re-launches the *current* channel at its new offset).
 
 All cross-thread communication is via `LatestSlot`s. **No `queue.Queue`, no module-global queues.** No `Lock` outside the slots' internal locks and the small `_eov_pending_lock`.
 
@@ -258,7 +263,8 @@ Reachable at `http://<pi-ip>/` (port 80) on the LAN. **No authentication** — t
 What it can do:
 - Read-only: current channel, per-channel playback position, log stream, USB storage usage.
 - Edit: per-channel playlist (drag-drop reorder, repeat counts), file/folder rename + delete on USB, whitelisted looper INI keys (`is_random`, `wait_time`, `mpv.{sound,video_stretch,hwdec}`, `retroarch.{verbose,audio_enable}`, `logging.relay_debug`).
-- Trigger: reboot the Pi.
+- Trigger: reboot the Pi; ❚❚ PAUSE / ▶ PLAY (global pause); ⏮ RESTART (clock to 0, clears scrub offsets).
+- **Modes**: while playing, dragging across a channel row scrubs that channel only; clip reorder/move, library drops and right-click eject are locked. While paused, rows are editable and scrubbing is off.
 
 What it does **not** do: switch channels (rotary encoder is the only input), edit network config, manage hostname/IP.
 

@@ -35,9 +35,9 @@ format that never shipped) are ignored — users rebuild via the web UI.
 import json
 import logging
 import os
-import tempfile
 from typing import Callable, List, Optional
 
+from .atomic_json import write_json_atomic
 from .model import Movie
 
 log = logging.getLogger('looper.playlist')
@@ -247,21 +247,8 @@ def write_central_playlist(usb_root: str, channels: dict) -> None:
     }
     payload = {'version': PLAYLIST_VERSION, 'channels': serial_channels}
 
-    final_path = os.path.join(usb_root, CENTRAL_PLAYLIST_FILENAME)
-    fd, tmp_path = tempfile.mkstemp(prefix='.playlist-', suffix='.tmp',
-                                    dir=usb_root)
-    try:
-        with os.fdopen(fd, 'w') as f:
-            json.dump(payload, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, final_path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    final_path = write_json_atomic(usb_root, CENTRAL_PLAYLIST_FILENAME,
+                                   payload)
     populated = sum(1 for v in serial_channels.values() if v.get('entries'))
     log.info('wrote %s (%d channels populated)', final_path, populated)
 

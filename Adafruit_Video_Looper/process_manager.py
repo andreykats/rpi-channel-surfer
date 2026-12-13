@@ -14,11 +14,11 @@ from typing import Optional
 import RPi.GPIO as GPIO
 
 from .latest_slot import LatestSlot
-from .model import Playlist, Movie, BroadcastChannelManager
+from .model import Playlist, Movie, BroadcastChannelManager, BroadcastClock
 from .rotary import ChannelSwitcher
 from .mpv import MPVPlayer
 from .retroarch import RetroArchPlayer
-from . import playlist_io
+from . import broadcast_state, playlist_io
 
 log = logging.getLogger('looper.main')
 wlog = logging.getLogger('looper.worker')
@@ -41,6 +41,13 @@ class ChannelIntent:
 @dataclass
 class EovIntent:
     channel: int
+
+
+@dataclass
+class PauseIntent:
+    """Pause or resume the video player. Published by the web layer;
+    consumed by the channel worker, which owns all player calls."""
+    paused: bool
 
 
 @dataclass
@@ -82,7 +89,10 @@ class ProcessManager:
         self._playlist = None
         self._broadcast_manager = None
         self._current_channel = 2  # Start on channel 2
-        self._broadcast_start_time = time.time()
+        # Shared broadcast clock. Lives on the ProcessManager (not the
+        # BroadcastChannelManager) so pause state and elapsed time survive
+        # playlist rebuilds on USB insert.
+        self._clock = BroadcastClock()
         # USB mount holding the central playlist.json. Populated by
         # _build_broadcast_channels; consumed by the web layer for reads,
         # writes, and uploads. None when no USB is mounted.
@@ -111,6 +121,7 @@ class ProcessManager:
         self._channel_intent_slot = LatestSlot(self._worker_wake)
         self._eov_intent_slot = LatestSlot(self._worker_wake)
         self._playlist_intent_slot = LatestSlot(self._worker_wake)
+        self._pause_intent_slot = LatestSlot(self._worker_wake)
         self._eov_pending = False
         self._eov_pending_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -282,7 +293,9 @@ class ProcessManager:
         log.info('using broadcast TV mode (root=%s, central-file=%s)',
                  chosen_root, 'present' if central else 'absent')
 
-        manager = BroadcastChannelManager(self._broadcast_start_time)
+        manager = BroadcastChannelManager(
+            self._clock, broadcast_state.read_channel_offsets(chosen_root)
+        )
 
         central_channels = central['channels'] if central else {}
 
@@ -339,17 +352,22 @@ class ProcessManager:
             PlaylistIntent(channel=channel, playlist=playlist)
         )
 
-    def reset_broadcast(self) -> Optional[float]:
-        """Set T0 = now, route a reset intent through the worker. Returns
-        the new T0, or None when broadcast mode is disabled (legacy /
-        sequential mode). T0 itself is a single float assignment — atomic
-        under CPython GIL.
+    def reset_broadcast(self) -> bool:
+        """Restart the broadcast clock at 0 and clear every channel's scrub
+        offset, so all channels go back to the start of their playlists.
+        The paused state is kept. Returns False when broadcast mode is
+        disabled (legacy / sequential mode).
         """
-        if self._broadcast_manager is None:
-            return None
-        T0 = time.time()
-        self._broadcast_start_time = T0
-        self._broadcast_manager._broadcast_start_time = T0
+        bm = self._broadcast_manager
+        if bm is None:
+            return False
+        self._clock.reset()
+        bm.set_channel_offsets({})
+        if self._active_usb_root:
+            try:
+                broadcast_state.write_channel_offsets(self._active_usb_root, {})
+            except (OSError, ValueError) as e:
+                log.warning('could not clear saved channel offsets: %s', e)
         # Publish to the channel-intent slot (not eov) so this wins over
         # any in-flight eov intent — the worker drains channel-intent
         # first.
@@ -357,24 +375,52 @@ class ProcessManager:
             ChannelIntent(channel=self._current_channel,
                           previous_channel=None, reason='reset')
         )
-        return T0
+        return True
 
-    def seek_broadcast(self, elapsed_sec: float) -> Optional[float]:
-        """Shift T0 so the broadcast clock reads `elapsed_sec` now, and
-        re-launch the current channel from the new offset. Returns the
-        new T0, or None when broadcast mode is disabled.
+    def seek_channel(self, channel: int, loop_position: float) -> float:
+        """Move one channel to `loop_position` seconds into its own loop,
+        leaving every other channel where it is. The new offset is saved
+        to the USB drive before it takes effect. Returns the offset.
+
+        Raises ValueError for a bad channel/position and OSError when the
+        offset can't be saved; nothing changes in either case.
+        """
+        bm = self._broadcast_manager
+        if bm is None:
+            raise ValueError('broadcast mode disabled')
+        total = bm._channel_durations.get(channel, 0)
+        if total <= 0:
+            raise ValueError('channel {0} has no timed content'.format(channel))
+        if not 0 <= loop_position < total:
+            raise ValueError('position outside channel loop')
+        if not self._active_usb_root:
+            raise OSError('no USB drive mounted')
+
+        offsets = bm.channel_offsets()
+        offsets[channel] = bm.offset_for_loop_position(channel, loop_position)
+        broadcast_state.write_channel_offsets(self._active_usb_root, offsets)
+        bm.set_channel_offsets(offsets)
+
+        if channel == self._current_channel:
+            self._channel_intent_slot.publish(
+                ChannelIntent(channel=channel, previous_channel=None,
+                              reason='seek')
+            )
+        return offsets[channel]
+
+    def set_paused(self, paused: bool) -> bool:
+        """Pause or resume the whole broadcast: the shared clock freezes
+        immediately and the worker pauses the video player. Returns False
+        when broadcast mode is disabled.
         """
         if self._broadcast_manager is None:
-            return None
-        elapsed_sec = max(0.0, float(elapsed_sec))
-        T0 = time.time() - elapsed_sec
-        self._broadcast_start_time = T0
-        self._broadcast_manager._broadcast_start_time = T0
-        self._channel_intent_slot.publish(
-            ChannelIntent(channel=self._current_channel,
-                          previous_channel=None, reason='seek')
-        )
-        return T0
+            return False
+        if paused:
+            self._clock.pause()
+        else:
+            self._clock.resume()
+        self._pause_intent_slot.publish(PauseIntent(paused=paused))
+        return True
 
     # Reconcile window — after a launch, watch for newer publishes for
     # this long. Subsequent intents during the window switch the player
@@ -395,10 +441,16 @@ class ProcessManager:
         while not self._stop_event.is_set():
             if not self._worker_wake.wait(timeout=0.2):
                 continue
+            pause_intent = self._pause_intent_slot.take()
             playlist_intent = self._playlist_intent_slot.take()
             channel_intent = self._channel_intent_slot.take()
             eov_intent = self._eov_intent_slot.take()
             self._worker_wake.clear()
+
+            # Apply pause first so any launch below starts in the right
+            # state.
+            if pause_intent is not None:
+                self._handle_pause_intent(pause_intent)
 
             if eov_intent is not None:
                 with self._eov_pending_lock:
@@ -447,6 +499,9 @@ class ProcessManager:
             if not self._worker_wake.wait(timeout=remaining):
                 return
             self._worker_wake.clear()
+            pause_intent = self._pause_intent_slot.take()
+            if pause_intent is not None:
+                self._handle_pause_intent(pause_intent)
             playlist_intent = self._playlist_intent_slot.take()
             newer = self._channel_intent_slot.take()
             # eov can arrive during the window; channel still wins, but
@@ -469,6 +524,17 @@ class ProcessManager:
             except Exception as e:
                 wlog.exception('worker error: %s', e)
             deadline = time.monotonic() + self._CHANNEL_RECONCILE_S
+
+    def _handle_pause_intent(self, intent):
+        """Pause/resume the video player. The flag sticks on the player,
+        so later launches (channel changes while paused) start paused.
+        RetroArch is left running: a game keeps playing during a pause.
+        """
+        wlog.info('handle pause paused=%s', intent.paused)
+        try:
+            self._players['video'].set_paused(intent.paused)
+        except Exception as e:
+            wlog.exception('worker error (pause): %s', e)
 
     def _handle_intent(self, intent):
         if isinstance(intent, ChannelIntent):
