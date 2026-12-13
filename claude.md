@@ -94,6 +94,7 @@ Five scenarios live under `tools/scenarios/`: `slow`, `rapid_spin`, `cross_band`
 - **Trigger**: USB drive contains numbered folders `1/` through `13/`
 - Each folder = one channel with its own playlist
 - **Synchronized playback**: All channels share a global start time
+- **Independent loops**: each channel wraps back to its first entry as soon as its own content ends (`elapsed % channel_duration`) — short channels don't wait for longer ones. No filler is inserted.
 - Switching channels seeks to correct position based on elapsed broadcast time
 - Uses `BroadcastChannelManager` class to calculate positions
 - **Playlist source**: if `<channel>/playlist.json` exists, channel order + repeats come from it. Otherwise the folder is scanned alphabetically (legacy behavior). The web UI is the editor — no manual JSON editing required.

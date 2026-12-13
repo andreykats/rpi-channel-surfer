@@ -1741,16 +1741,16 @@ input, textarea, [contenteditable="true"], .log-drawer-body {
 /* Pool sidebar tweaks (remove kind-stripe leftover space) */
 .pool-kind { display: none; }
 
-/* Legacy per-row and old global playhead overlays — both replaced by
-   .tl-playhead-global below. */
+/* Legacy per-row playhead overlays — replaced by
+   .tl-playhead-row-live below. */
 .tl-playhead { display: none; }
 .tl-playhead-row { display: none; }
 
-/* Single global playhead — spans every channel row. The wrap-safe
-   transition is handled in JS via a key bump on (elapsed % tMax)
-   wrap, so a CSS transition here is safe to keep for smooth motion
-   between 500 ms position envelopes. */
-.tl-playhead-global {
+/* Per-channel playhead — one per row, at (elapsed % channel_total).
+   Each channel wraps on its own length; the wrap is handled in JS via
+   a key bump, so a CSS transition here is safe to keep for smooth
+   motion between 500 ms position envelopes. */
+.tl-playhead-row-live {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -1759,7 +1759,7 @@ input, textarea, [contenteditable="true"], .log-drawer-body {
   z-index: 2;
   transition: left 500ms linear;
 }
-.tl-playhead-global-line {
+.tl-playhead-row-live-line {
   position: absolute;
   top: 0;
   bottom: 0;
@@ -1768,10 +1768,10 @@ input, textarea, [contenteditable="true"], .log-drawer-body {
   background: #ff3030;
   box-shadow: 0 0 8px rgba(255, 60, 60, 0.7);
 }
-.tl-playhead-global.is-scrubbing { transition: none; }
+.tl-playhead-row-live.is-scrubbing { transition: none; }
 
 /* Draggable handle for the broadcast playhead. Lives in the ruler row
-   above .tl-playhead-global; commits a seek on mouseup. */
+   above the channel rows; commits a seek on mouseup. */
 .tl-grabber {
   position: absolute;
   top: 0;

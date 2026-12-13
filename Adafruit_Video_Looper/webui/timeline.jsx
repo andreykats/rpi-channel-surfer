@@ -1,11 +1,11 @@
 // ─────────── Timeline ───────────
 // All channel rows share one horizontal time axis whose width represents
 // `tMax = max(channel total_duration over all channels)`. Channels
-// shorter than tMax show blank tail space; runtime-only hidden default
-// filler is not rendered in the editor timeline.
-// A single global playhead at `(elapsed % tMax) / tMax * row_width` runs
-// across all rows so the user can read down to see what's playing on
-// each channel at any instant.
+// shorter than tMax show blank tail space.
+// Every channel shares the broadcast clock but loops on its own length,
+// so each row has its own playhead at `elapsed % channel_total`. The
+// ruler grabber shows (and scrubs) the shared clock modulo tMax, which
+// lines up with the longest channel's playhead.
 //
 // Playlist entries arrive from the server (filename-based, schema v4
 // central) and are decorated client-side into:
@@ -104,25 +104,17 @@ function ChannelTimeline({
     return out;
   }, [effectiveTMax, tickStep]);
 
-  // Single global playhead position. When the elapsed wrap detection
-  // fires, bump a key so React remounts the element without animating
-  // backwards across the row.
+  // Grabber position on the ruler: shared clock modulo tMax.
   const elapsedSafe = (typeof broadcastElapsedSec === 'number'
                        && isFinite(broadcastElapsedSec))
     ? Math.max(0, broadcastElapsedSec) : 0;
   const clockFrac = tMax > 0 ? (elapsedSafe % tMax) / tMax : 0;
   // While scrubbing, render at the cursor's fraction; otherwise track
-  // the broadcast clock. Suppresses the wrap-key bump mid-drag.
+  // the broadcast clock.
   const playheadFrac = scrub ? scrub.frac : clockFrac;
-
-  const prevFracRef = React.useRef(playheadFrac);
-  const wrapKeyRef = React.useRef(0);
-  if (!scrub && clockFrac < prevFracRef.current - 0.0001) {
-    // Wrapped from near-100% back to 0%; bump the key so the next render
-    // mounts a fresh element that doesn't animate the jump.
-    wrapKeyRef.current += 1;
-  }
-  prevFracRef.current = playheadFrac;
+  // Clock fed to the per-row playheads. Mid-scrub it previews the
+  // elapsed value the seek will commit (frac * tMax).
+  const rowClockSec = scrub ? scrub.frac * tMax : elapsedSafe;
 
   // Scrub drag: grabber-driven seek of the broadcast clock. Mousedown
   // arms a drag; mousemove updates frac (re-reading the ruler bbox so
@@ -311,23 +303,18 @@ function ChannelTimeline({
                     {items.length === 0 && (
                       <div className="tl-empty">— DROP CLIPS HERE —</div>
                     )}
+                    {channelTotals[ch.num] > 0 && (
+                      <RowPlayhead
+                        clockSec={rowClockSec}
+                        totalSec={channelTotals[ch.num]}
+                        pxPerSec={pxPerSec}
+                        scrubbing={!!scrub}
+                      />
+                    )}
                   </div>
                 </div>
               );
             })}
-
-            {/* Single global playhead — spans all rows. Hidden when no
-                channel has content (tMax=0). Wrap-safe via key bump. */}
-            {tMax > 0 && (
-              <div
-                key={wrapKeyRef.current}
-                className={`tl-playhead-global${scrub ? ' is-scrubbing' : ''}`}
-                style={{
-                  left: HEADER_PX + playheadFrac * totalPx,
-                }}>
-                <div className="tl-playhead-global-line" />
-              </div>
-            )}
           </div>
         </div>
       </div>
@@ -356,6 +343,27 @@ function ChannelTimeline({
           onClose={() => setRulerMenu(null)}
         />
       )}
+    </div>
+  );
+}
+
+// Per-channel playhead at `clockSec % totalSec`. When the channel wraps
+// back to its first entry, bump a key so React remounts the element
+// instead of animating backwards across the row.
+function RowPlayhead({ clockSec, totalSec, pxPerSec, scrubbing }) {
+  const posSec = clockSec % totalSec;
+  const prevRef = React.useRef(posSec);
+  const wrapKeyRef = React.useRef(0);
+  if (!scrubbing && posSec < prevRef.current - 0.001) {
+    wrapKeyRef.current += 1;
+  }
+  prevRef.current = posSec;
+  return (
+    <div
+      key={wrapKeyRef.current}
+      className={`tl-playhead-row-live${scrubbing ? ' is-scrubbing' : ''}`}
+      style={{ left: posSec * pxPerSec }}>
+      <div className="tl-playhead-row-live-line" />
     </div>
   );
 }

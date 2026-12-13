@@ -507,7 +507,7 @@ def _build_state_snapshot(pm) -> dict:
             if pl.length() > 0:
                 selection = bm.calculate_broadcast_position(ch_num)
                 movie = selection.movie
-                if movie is not None and not selection.hidden:
+                if movie is not None:
                     cumulative = 0
                     for m in pl._movies:
                         if m is movie:
@@ -566,7 +566,7 @@ def _is_currently_playing(pm, target: Path) -> bool:
         return False
     selection = bm.calculate_broadcast_position(ch)
     movie = selection.movie
-    if movie is None or selection.hidden:
+    if movie is None:
         return False
     try:
         return Path(movie.target).resolve(strict=False) == target
@@ -584,7 +584,7 @@ def _folder_contains_playing(pm, folder: Path) -> bool:
         return False
     selection = bm.calculate_broadcast_position(pm._current_channel)
     movie = selection.movie
-    if movie is None or selection.hidden:
+    if movie is None:
         return False
     try:
         active = Path(movie.target).resolve(strict=False)
@@ -1442,7 +1442,7 @@ async def _emit_positions(pm, broker: Broker):
             continue
         selection = bm.calculate_broadcast_position(ch_num)
         movie = selection.movie
-        if movie is None or selection.hidden:
+        if movie is None:
             continue
         loop_total = bm._channel_durations.get(ch_num, 0)
         cumulative = 0

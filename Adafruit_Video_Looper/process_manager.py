@@ -283,10 +283,6 @@ class ProcessManager:
                  chosen_root, 'present' if central else 'absent')
 
         manager = BroadcastChannelManager(self._broadcast_start_time)
-        default_duration = self._get_video_duration(DEFAULT_VIDEO_PATH)
-        manager.set_default_movie(
-            Movie(DEFAULT_VIDEO_PATH, 'default', 1, default_duration)
-        )
 
         central_channels = central['channels'] if central else {}
 
@@ -496,9 +492,8 @@ class ProcessManager:
                 wlog.info('handle channel=%d empty default-video', channel)
                 self._play_default_video()
                 return
-            wlog.info('channel %d playing %s%s', channel,
-                      selection.movie.filename,
-                      ' hidden-filler' if selection.hidden else '')
+            wlog.info('channel %d playing %s', channel,
+                      selection.movie.filename)
             self._play_selection(selection)
             self._playback_stopped = False
         else:
@@ -559,15 +554,14 @@ class ProcessManager:
                 self._playback_stopped = False
 
     def _play_selection(self, selection):
-        """Play a broadcast selection, including hidden filler bounds."""
+        """Play a broadcast selection at its computed seek offset."""
         self._play_movie(
             selection.movie,
             seek_offset=selection.seek_offset,
-            play_length=selection.play_length,
             loop=selection.loop,
         )
 
-    def _play_movie(self, movie, seek_offset=None, play_length=None, loop=None):
+    def _play_movie(self, movie, seek_offset=None, loop=None):
         """Play a movie with the appropriate player."""
         player = self._get_player_for_movie(movie)
 
@@ -581,7 +575,6 @@ class ProcessManager:
         if movie.content_type == 'video':
             player.play(movie, vol=self._sound_vol,
                         seek_position=seek_offset,
-                        play_length=play_length,
                         loop=loop)
         else:
             player.play(movie, vol=self._sound_vol)
