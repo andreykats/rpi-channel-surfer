@@ -20,7 +20,9 @@ RELAY_BAND_PIN = 17  # Band selector relay
 
 PULSE_WIDTH_S = 0.03   # how long a relay stays HIGH
 PULSE_GAP_S = 0.03     # gap between successive pulses
-BAND_SETTLE_S = 2.0    # modulator's own settle delay after a band cycle
+# The modulator commits a band change 1.25-1.5 s after the last band press
+# (measured 2026-12-13); tune presses sent before that land on the OLD band.
+BAND_SETTLE_S = 1.7
 
 # Set up GPIO for Relays
 GPIO.setmode(GPIO.BCM)  # Use Broadcom pin numbering
